@@ -1,0 +1,5 @@
+# 数据集（raw/processed，体积大，从 Spider 官方下载后本地解压）
+data/
+
+# 第三方参考仓库/数据集
+third_party/

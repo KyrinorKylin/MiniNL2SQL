@@ -11,25 +11,25 @@
 - 展示行数受 ``configs/common.yaml`` 中的 ``sql_tool.max_rows`` 限制；
 - 任何异常都转成结构化错误，不向调用方抛异常；
 - 查询成功但无数据时返回 ``success: true`` 与空 ``rows``；
-- ``shape`` 始终是真实行列数，与是否截断无关。
+- ``shape`` 始终是真实的 ``[行数, 列数]``，与是否截断无关。
 
 输出格式::
 
     {
         "full_result": {
-            "shape": [2, 5000],
+            "shape": [5000, 2],                # [行数, 列数]
             "columns": ["aid", "name"],
             "rows": [[1, "alice"], ...],       # 全部行
         },
         "observation": {
             "success": true,
-            "shape": [2, 5000],                # 真实 [列数, 行数]
+            "shape": [5000, 2],                # 真实 [行数, 列数]
             "columns": ["aid", "name"],
             "rows": [[1, "alice"], ...],       # 最多 max_rows 行
             "error": null,
             "truncated": true,
             "max_rows": 25,
-            "message": "结果超过限制，仅展示前 25 行，真实行数为 5000 行",
+            "notice": "结果超过限制，仅展示前 25 行，真实行数为 5000 行",
         },
     }
 
@@ -96,19 +96,19 @@ def _failure(error_type: str, message: str, max_rows: int) -> dict:
             "error": {"type": error_type, "message": message},
             "truncated": False,
             "max_rows": max_rows,
-            "message": None,
+            "notice": None,
         },
     }
 
 
 def _success(columns: list[str], rows: list[list], max_rows: int) -> dict:
     """构造成功结果：观察视图截断到 max_rows，完整视图保留全部行。"""
-    shape = [len(columns), len(rows)]
+    shape = [len(rows), len(columns)]
     truncated = len(rows) > max_rows
     if truncated:
-        message = f"结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
+        notice = f"结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
     else:
-        message = f"结果未超过限制，共 {len(rows)} 行"
+        notice = f"结果未超过限制，共 {len(rows)} 行"
 
     return {
         "full_result": {
@@ -124,7 +124,7 @@ def _success(columns: list[str], rows: list[list], max_rows: int) -> dict:
             "error": None,
             "truncated": truncated,
             "max_rows": max_rows,
-            "message": message,
+            "notice": notice,
         },
     }
 

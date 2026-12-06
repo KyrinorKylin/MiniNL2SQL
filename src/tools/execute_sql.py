@@ -1,31 +1,39 @@
 """SQL 执行工具。
 
-接收 ``db_id`` 与 SQL，在只读连接上执行查询，返回结构化结果或结构化错误，
-供 Agent 直接作为 Observation 使用。
+接收 ``db_id`` 与 SQL，在只读连接上执行查询，同时产出两份结果：
+
+- ``observation``：给 Agent 看的展示结果，行数受 ``max_rows`` 限制，避免大量数据撑爆上下文；
+- ``full_result``：截断前的完整结果，供评估模块计算执行准确率，不做任何截断。
 
 设计约束：
 - 只读连接（``mode=ro``）+ 语句白名单，双重保证只有查询能执行；
 - 单条 SQL 受 ``configs/database.yaml`` 中的 ``query_timeout`` 限制；
-- 任何异常都转成 ``{"success": false, "error": {...}}``，不向调用方抛异常；
-- 查询成功但无数据时返回 ``success: true`` 与空 ``rows``。
+- 任何异常都转成结构化错误，不向调用方抛异常；
+- 查询成功但无数据时返回 ``success: true`` 与空 ``rows``；
+- ``shape`` 始终是真实行列数，与是否截断无关。
 
 输出格式::
 
     {
-        "success": true,
-        "shape": [2, 1],          # [列数, 行数]
-        "columns": ["aid", "name"],
-        "rows": [[1, "alice"]],
-        "error": null,
+        "full_result": {
+            "shape": [2, 5000],
+            "columns": ["aid", "name"],
+            "rows": [[1, "alice"], ...],       # 全部行
+        },
+        "observation": {
+            "success": true,
+            "shape": [2, 5000],                # 真实 [列数, 行数]
+            "columns": ["aid", "name"],
+            "rows": [[1, "alice"], ...],       # 最多 max_rows 行
+            "error": null,
+            "truncated": true,
+            "max_rows": 100,
+            "message": "结果超过限制，仅展示前 100 行，真实行数为 5000 行",
+        },
     }
 
-    {
-        "success": false,
-        "shape": [0, 0],
-        "columns": [],
-        "rows": [],
-        "error": {"type": "OperationalError", "message": "no such table: student"},
-    }
+执行失败时 ``full_result`` 为 ``None``，``observation.success`` 为 ``false``，
+``error`` 中给出异常类型与可读信息。
 """
 
 from __future__ import annotations
@@ -33,6 +41,9 @@ from __future__ import annotations
 import sqlite3
 
 from src.database.connection import DatabaseConfig, database_connection
+
+# Agent 可见的最大行数
+DEFAULT_MAX_ROWS = 100
 
 # 允许的查询语句首个关键字（WITH 用于 CTE 查询，VALUES 返回常量行，EXPLAIN 仅做执行计划分析）
 _ALLOWED_KEYWORDS = {"select", "with", "values", "explain"}
@@ -74,13 +85,48 @@ def _leading_keyword(sql: str) -> str | None:
     return None
 
 
-def _failure(error_type: str, message: str) -> dict:
+def _failure(error_type: str, message: str, max_rows: int) -> dict:
+    """构造失败结果：没有可评估的数据，``full_result`` 为 None。"""
     return {
-        "success": False,
-        "shape": [0, 0],
-        "columns": [],
-        "rows": [],
-        "error": {"type": error_type, "message": message},
+        "full_result": None,
+        "observation": {
+            "success": False,
+            "shape": [0, 0],
+            "columns": [],
+            "rows": [],
+            "error": {"type": error_type, "message": message},
+            "truncated": False,
+            "max_rows": max_rows,
+            "message": None,
+        },
+    }
+
+
+def _success(columns: list[str], rows: list[list], max_rows: int) -> dict:
+    """构造成功结果：观察视图截断到 max_rows，完整视图保留全部行。"""
+    shape = [len(columns), len(rows)]
+    truncated = len(rows) > max_rows
+    if truncated:
+        message = f"结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
+    else:
+        message = f"结果未超过限制，共 {len(rows)} 行"
+
+    return {
+        "full_result": {
+            "shape": list(shape),
+            "columns": columns,
+            "rows": rows,
+        },
+        "observation": {
+            "success": True,
+            "shape": list(shape),
+            "columns": columns,
+            "rows": rows[:max_rows],
+            "error": None,
+            "truncated": truncated,
+            "max_rows": max_rows,
+            "message": message,
+        },
     }
 
 
@@ -88,6 +134,7 @@ def execute_sql(
     db_id: str,
     sql: str,
     *,
+    max_rows: int = DEFAULT_MAX_ROWS,
     config: DatabaseConfig | None = None,
 ) -> dict:
     """在指定数据库上执行一条只读查询。
@@ -95,20 +142,23 @@ def execute_sql(
     Args:
         db_id: 数据库标识，例如 ``"academic"``。
         sql: 待执行的 SQL，只允许 SELECT / WITH / VALUES / EXPLAIN。
+        max_rows: ``observation.rows`` 最多返回的行数，默认 100；``full_result`` 不受影响。
         config: 自定义配置，默认读取 ``configs/database.yaml``。
 
     Returns:
-        结构化结果字典；执行失败时 ``success`` 为 False，并在 ``error`` 中给出
-        异常类型与可读信息（不含堆栈）。
+        ``{"full_result": ..., "observation": ...}`` 结构化结果；执行失败时
+        ``full_result`` 为 None，``observation`` 中给出异常类型与可读信息（不含堆栈）。
     """
+    if not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 1:
+        return _failure("ValueError", f"max_rows 必须是正整数，收到: {max_rows!r}", DEFAULT_MAX_ROWS)
     if not isinstance(db_id, str) or not db_id.strip():
-        return _failure("ValueError", f"db_id 必须是非空字符串，收到: {db_id!r}")
+        return _failure("ValueError", f"db_id 必须是非空字符串，收到: {db_id!r}", max_rows)
     if not isinstance(sql, str) or not sql.strip():
-        return _failure("ValueError", "sql 必须是非空字符串")
+        return _failure("ValueError", "sql 必须是非空字符串", max_rows)
 
     keyword = _leading_keyword(sql)
     if keyword is None:
-        return _failure("NotAllowedSQL", "SQL 为空或仅包含注释")
+        return _failure("NotAllowedSQL", "SQL 为空或仅包含注释", max_rows)
     if keyword not in _ALLOWED_KEYWORDS:
         if keyword in _WRITE_KEYWORDS:
             message = f"拒绝写操作：SQL 工具只允许查询（检测到 {keyword.upper()}）"
@@ -117,7 +167,7 @@ def execute_sql(
                 "仅支持 SELECT / WITH / VALUES / EXPLAIN 查询"
                 f"（检测到关键字 {keyword.upper()}）"
             )
-        return _failure("NotAllowedSQL", message)
+        return _failure("NotAllowedSQL", message, max_rows)
 
     try:
         with database_connection(db_id.strip(), config=config) as connection:
@@ -128,15 +178,9 @@ def execute_sql(
     except sqlite3.OperationalError as exc:
         # 执行超时在连接层表现为中断信号；工具层转成可读的超时错误
         if "interrupted" in str(exc).lower():
-            return _failure("QueryTimeoutError", "SQL 执行超时，已中止")
-        return _failure(type(exc).__name__, str(exc))
+            return _failure("QueryTimeoutError", "SQL 执行超时，已中止", max_rows)
+        return _failure(type(exc).__name__, str(exc), max_rows)
     except Exception as exc:  # noqa: BLE001 工具层必须把任何异常转成 Observation
-        return _failure(type(exc).__name__, str(exc))
+        return _failure(type(exc).__name__, str(exc), max_rows)
 
-    return {
-        "success": True,
-        "shape": [len(columns), len(rows)],
-        "columns": columns,
-        "rows": rows,
-        "error": None,
-    }
+    return _success(columns, rows, max_rows)

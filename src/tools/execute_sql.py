@@ -9,7 +9,7 @@
 - 只读连接（``mode=ro``）+ 语句白名单，双重保证只有查询能执行；
 - 单条 SQL 受 ``configs/common.yaml`` 中的 ``database.query_timeout`` 限制；
 - 展示行数受 ``configs/common.yaml`` 中的 ``sql_tool.max_rows`` 限制；
-- 任何异常都转成结构化错误，不向调用方抛异常；
+- 任何异常都在对应执行阶段捕获，并转为 ``src/utils/errors.py`` 中的统一错误对象；
 - 查询成功但无数据时返回 ``success: true`` 与空 ``rows``，并在 ``notice`` 中说明空结果不是错误；
 - ``shape`` 始终是真实的 ``[行数, 列数]``，与是否截断无关。
 
@@ -34,15 +34,20 @@
     }
 
 执行失败时 ``full_result`` 为 ``None``，``observation.success`` 为 ``false``，
-``error`` 中给出异常类型与可读信息。
+``error`` 固定为 ``{"type": <ErrorType>, "message": <可读信息>}``。
 """
 
 from __future__ import annotations
 
-import sqlite3
-
-from src.database.connection import database_connection
+from src.database.connection import connect_database, resolve_database_path
 from src.utils.config import ConfigError, DatabaseConfig, load_sql_tool_config
+from src.utils.errors import (
+    ErrorType,
+    ExecutionStage,
+    SQLNotAllowedError,
+    ToolError,
+    classify_exception,
+)
 
 # 允许的查询语句首个关键字（WITH 用于 CTE 查询，VALUES 返回常量行，EXPLAIN 仅做执行计划分析）
 _ALLOWED_KEYWORDS = {"select", "with", "values", "explain"}
@@ -53,10 +58,6 @@ _WRITE_KEYWORDS = {
     "vacuum", "reindex", "analyze",
     "begin", "commit", "rollback", "savepoint", "release", "end",
 }
-
-
-class NotAllowedSQL(ValueError):
-    """SQL 不是查询语句，被工具拒绝。"""
 
 
 def _leading_keyword(sql: str) -> str | None:
@@ -84,7 +85,28 @@ def _leading_keyword(sql: str) -> str | None:
     return None
 
 
-def _failure(error_type: str, message: str, max_rows: int) -> dict:
+def _ensure_query_allowed(sql: str) -> None:
+    """SQL 语句安全检查：只允许查询，写操作或非法写法直接抛异常。"""
+    if not isinstance(sql, str) or not sql.strip():
+        raise ValueError("sql 必须是非空字符串")
+
+    keyword = _leading_keyword(sql)
+    if keyword is None:
+        raise ValueError("SQL 为空或仅包含注释")
+    if keyword in _ALLOWED_KEYWORDS:
+        return
+    if keyword in _WRITE_KEYWORDS:
+        raise SQLNotAllowedError(
+            f"拒绝写操作：SQL 工具只允许查询（检测到 {keyword.upper()}）"
+        )
+    # 非写操作也不在查询白名单内，按语法/写法错误处理
+    raise ValueError(
+        "仅支持 SELECT / WITH / VALUES / EXPLAIN 查询"
+        f"（检测到关键字 {keyword.upper()}）"
+    )
+
+
+def _failure(error: ToolError, max_rows: int) -> dict:
     """构造失败结果：没有可评估的数据，``full_result`` 为 None。"""
     return {
         "full_result": None,
@@ -93,10 +115,10 @@ def _failure(error_type: str, message: str, max_rows: int) -> dict:
             "shape": [0, 0],
             "columns": [],
             "rows": [],
-            "error": {"type": error_type, "message": message},
+            "error": error.to_dict(),
             "truncated": False,
             "max_rows": max_rows,
-            "notice": None,
+            "notice": "查询失败",
         },
     }
 
@@ -109,9 +131,9 @@ def _success(columns: list[str], rows: list[list], max_rows: int) -> dict:
         # 空结果不等于执行失败，显式告知模型这是"查询成功但无数据"
         notice = "查询执行成功，但没有满足条件的数据；空结果不代表执行错误"
     elif truncated:
-        notice = f"结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
+        notice = f"查询成功，但结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
     else:
-        notice = f"结果未超过限制，共 {len(rows)} 行"
+        notice = f"查询成功，结果未超过限制，共 {len(rows)} 行"
 
     return {
         "full_result": {
@@ -150,45 +172,52 @@ def execute_sql(
 
     Returns:
         ``{"full_result": ..., "observation": ...}`` 结构化结果；执行失败时
-        ``full_result`` 为 None，``observation`` 中给出异常类型与可读信息（不含堆栈）。
+        ``full_result`` 为 None，``observation.error`` 为统一的 ``{type, message}``。
     """
     if max_rows is None:
         try:
             max_rows = load_sql_tool_config().max_rows
         except ConfigError as exc:
-            return _failure("ConfigError", str(exc), 0)
+            return _failure(ToolError(ErrorType.INTERNAL_ERROR, str(exc)), 0)
     if not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 1:
-        return _failure("ValueError", f"max_rows 必须是正整数，收到: {max_rows!r}", 0)
-    if not isinstance(db_id, str) or not db_id.strip():
-        return _failure("ValueError", f"db_id 必须是非空字符串，收到: {db_id!r}", max_rows)
-    if not isinstance(sql, str) or not sql.strip():
-        return _failure("ValueError", "sql 必须是非空字符串", max_rows)
+        return _failure(
+            ToolError(ErrorType.INTERNAL_ERROR, f"max_rows 必须是正整数，收到: {max_rows!r}"),
+            0,
+        )
 
-    keyword = _leading_keyword(sql)
-    if keyword is None:
-        return _failure("NotAllowedSQL", "SQL 为空或仅包含注释", max_rows)
-    if keyword not in _ALLOWED_KEYWORDS:
-        if keyword in _WRITE_KEYWORDS:
-            message = f"拒绝写操作：SQL 工具只允许查询（检测到 {keyword.upper()}）"
-        else:
-            message = (
-                "仅支持 SELECT / WITH / VALUES / EXPLAIN 查询"
-                f"（检测到关键字 {keyword.upper()}）"
-            )
-        return _failure("NotAllowedSQL", message, max_rows)
+    # 阶段 1：SQL 语句安全检查（无需访问数据库）
+    try:
+        _ensure_query_allowed(sql)
+    except Exception as exc:  # noqa: BLE001 工具层必须把任何异常转成 Observation
+        return _failure(classify_exception(exc, ExecutionStage.SQL_SAFETY_CHECK), max_rows)
+
+    # 阶段 2：数据库定位（db_id -> 文件路径）
+    try:
+        db_path = resolve_database_path(db_id, config=config)
+    except Exception as exc:  # noqa: BLE001
+        return _failure(classify_exception(exc, ExecutionStage.DATABASE_LOCATE), max_rows)
+
+    # 阶段 3：数据库连接（只读、带执行超时）
+    try:
+        connection = connect_database(db_path, config=config)
+    except Exception as exc:  # noqa: BLE001
+        return _failure(classify_exception(exc, ExecutionStage.DATABASE_CONNECT), max_rows)
 
     try:
-        with database_connection(db_id.strip(), config=config) as connection:
+        # 阶段 4：SQL 执行
+        try:
             cursor = connection.cursor()
             cursor.execute(sql)
+        except Exception as exc:  # noqa: BLE001
+            return _failure(classify_exception(exc, ExecutionStage.SQL_EXECUTE), max_rows)
+
+        # 阶段 5：结果处理
+        try:
             columns = [description[0] for description in cursor.description or ()]
             rows = [list(row) for row in cursor.fetchall()]
-    except sqlite3.OperationalError as exc:
-        # 执行超时在连接层表现为中断信号；工具层转成可读的超时错误
-        if "interrupted" in str(exc).lower():
-            return _failure("QueryTimeoutError", "SQL 执行超时，已中止", max_rows)
-        return _failure(type(exc).__name__, str(exc), max_rows)
-    except Exception as exc:  # noqa: BLE001 工具层必须把任何异常转成 Observation
-        return _failure(type(exc).__name__, str(exc), max_rows)
+        except Exception as exc:  # noqa: BLE001
+            return _failure(classify_exception(exc, ExecutionStage.RESULT_PROCESSING), max_rows)
+    finally:
+        connection.close()
 
     return _success(columns, rows, max_rows)

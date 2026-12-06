@@ -42,6 +42,17 @@ def assert_failure(result: dict, expected_type: str, *, max_rows: int | None = N
     assert result["full_result"] is None
 
     observation = result["observation"]
+    # observation 的键集合是 Agent 消费契约的一部分，不能被随意增删
+    assert set(observation) == {
+        "success",
+        "shape",
+        "columns",
+        "rows",
+        "error",
+        "truncated",
+        "max_rows",
+        "notice",
+    }
     assert observation["success"] is False
     assert observation["shape"] == [0, 0]
     assert observation["columns"] == []
@@ -56,6 +67,7 @@ def assert_failure(result: dict, expected_type: str, *, max_rows: int | None = N
     assert isinstance(error["message"], str) and error["message"].strip()
     # 错误信息直接作为模型输入，不能带 Python 堆栈噪音
     assert "Traceback" not in error["message"]
+    assert 'File "' not in error["message"]
 
     if max_rows is not None:
         assert observation["max_rows"] == max_rows
@@ -493,3 +505,147 @@ class TestInternalErrors:
         )
 
         assert_failure(result, "InternalError", max_rows=0)
+
+
+class TestClassificationBranches:
+    """SQLite 报错文本到错误类型的规则分支。"""
+
+    @pytest.mark.parametrize(
+        ("sqlite_message", "expected_type", "expected_text"),
+        [
+            pytest.param("interrupted", "SQLTimeoutError", "超时", id="interrupted"),
+            pytest.param(
+                "database is locked", "SQLTimeoutError", "locked", id="locked"
+            ),
+            pytest.param(
+                "attempt to write a readonly database",
+                "SQLPermissionError",
+                "readonly",
+                id="readonly",
+            ),
+            pytest.param(
+                "not authorized", "SQLPermissionError", "not authorized", id="not_authorized"
+            ),
+        ],
+    )
+    def test_execute_error_message_rules(
+        self,
+        db_config: DatabaseConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        sqlite_message: str,
+        expected_type: str,
+        expected_text: str,
+    ):
+        cursor = _FakeCursor(
+            fail_at="execute", error=sqlite3.OperationalError(sqlite_message)
+        )
+        connection = _patch_connection(monkeypatch, cursor)
+
+        observation = assert_failure(
+            execute_sql("shop", "SELECT 1", config=db_config), expected_type
+        )
+        assert expected_text in observation["error"]["message"].lower()
+        assert connection.closed is True
+
+    def test_result_processing_value_error_is_internal_error(
+        self, db_config: DatabaseConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        # ValueError 在非定位/安全检查阶段应回退为 InternalError
+        cursor = _FakeCursor(error=ValueError("bad result value"))
+        connection = _patch_connection(monkeypatch, cursor)
+
+        observation = assert_failure(
+            execute_sql("shop", "SELECT 1", config=db_config), "InternalError"
+        )
+        assert "bad result value" in observation["error"]["message"]
+        assert connection.closed is True
+
+
+class TestUnexpectedExceptionsAreCaptured:
+    """非 SQLite 的意外异常也不能泄漏，统一转为 InternalError。"""
+
+    def test_safety_check_exception(
+        self, db_config: DatabaseConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        def _boom(sql):
+            raise RuntimeError("safety stage boom")
+
+        monkeypatch.setattr(execute_sql_module, "_ensure_query_allowed", _boom)
+
+        observation = assert_failure(
+            execute_sql("shop", "SELECT 1", config=db_config), "InternalError"
+        )
+        assert "safety stage boom" in observation["error"]["message"]
+
+    def test_database_locate_exception(
+        self, db_config: DatabaseConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        def _boom(db_id, config=None):
+            raise RuntimeError("locate stage boom")
+
+        monkeypatch.setattr(execute_sql_module, "resolve_database_path", _boom)
+
+        observation = assert_failure(
+            execute_sql("shop", "SELECT 1", config=db_config), "InternalError"
+        )
+        assert "locate stage boom" in observation["error"]["message"]
+
+    def test_database_connect_exception(
+        self, db_config: DatabaseConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        def _boom(*args, **kwargs):
+            raise RuntimeError("connect stage boom")
+
+        monkeypatch.setattr(execute_sql_module, "connect_database", _boom)
+
+        observation = assert_failure(
+            execute_sql("shop", "SELECT 1", config=db_config), "InternalError"
+        )
+        assert "connect stage boom" in observation["error"]["message"]
+
+
+class TestErrorTypeCoverage:
+    """对外声明的九类错误类型必须全部可达。"""
+
+    def test_all_declared_error_types_are_reachable(
+        self,
+        db_config: DatabaseConfig,
+        corrupt_db_config: DatabaseConfig,
+        short_timeout_config: DatabaseConfig,
+    ):
+        calls = [
+            # SQLPermissionError
+            {"db_id": "shop", "sql": "DELETE FROM customers", "config": db_config},
+            # SQLSyntaxError
+            {"db_id": "shop", "sql": "", "config": db_config},
+            # DatabaseNotFound
+            {"db_id": "missing_db", "sql": "SELECT 1", "config": db_config},
+            # DatabaseConnectionError
+            {"db_id": "broken", "sql": "SELECT 1", "config": corrupt_db_config},
+            # TableNotFound
+            {"db_id": "shop", "sql": "SELECT * FROM no_such_table", "config": db_config},
+            # ColumnNotFound
+            {
+                "db_id": "shop",
+                "sql": "SELECT no_such_column FROM customers",
+                "config": db_config,
+            },
+            # SQLTimeoutError
+            {"db_id": "shop", "sql": RUNAWAY_SQL, "config": short_timeout_config},
+            # SQLExecutionError
+            {
+                "db_id": "shop",
+                "sql": "SELECT no_such_function(1)",
+                "config": db_config,
+            },
+            # InternalError
+            {"db_id": "shop", "sql": "SELECT 1", "config": db_config, "max_rows": 0},
+        ]
+
+        produced = set()
+        for call in calls:
+            result = execute_sql(**call)
+            assert result["full_result"] is None
+            produced.add(result["observation"]["error"]["type"])
+
+        assert produced == {item.value for item in ErrorType}

@@ -1,4 +1,4 @@
-# SQLite 数据库访问层配置（阶段 1）
+# 项目公共配置（阶段 1）
 database:
   # Spider 原始数据库根目录；相对路径以项目根目录为准，也可以写绝对路径
   dir: data/raw/database
@@ -7,4 +7,9 @@ database:
   path_template: "{dir}/{db_id}/{db_id}.sqlite"
 
   # 单条 SQL 执行超时（秒），同时作为等待数据库文件锁的超时
-  query_timeout: 30
+  query_timeout: 60
+
+sql_tool:
+  # 单次查询展示给 Agent 的最大行数（observation.rows）；
+  # full_result 始终保留完整数据，不受该限制
+  max_rows: 25

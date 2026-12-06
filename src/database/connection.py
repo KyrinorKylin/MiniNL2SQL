@@ -1,7 +1,7 @@
 """SQLite 数据库访问层。
 
 职责：
-- 从 ``configs/database.yaml`` 读取数据库目录、路径模板与执行超时；
+- 从 ``src/utils/config.py`` 读取 ``configs/common.yaml`` 中的数据库目录、路径模板与执行超时；
 - 根据 ``db_id`` 定位 Spider 目录下的 SQLite 文件；
 - 建立只读连接（``mode=ro``），避免执行工具意外修改数据；
 - 限制单条 SQL 的执行时长，防止慢查询阻塞 Agent；
@@ -20,25 +20,15 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from types import TracebackType
 
-import yaml
+from src.utils.config import DatabaseConfig, DatabaseConfigError, load_database_config
 
-# 项目根目录：src/database/connection.py -> src/database -> src -> 项目根
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# 数据库配置文件
-DATABASE_CONFIG_PATH = PROJECT_ROOT / "configs" / "database.yaml"
 # SQLite 虚拟机的进度回调间隔（指令数），越小超时越灵敏、开销略大
 _PROGRESS_HANDLER_STEPS = 1000
 # 直接构造 SQLiteConnection 时的兜底超时；正常使用会被配置覆盖
 _FALLBACK_QUERY_TIMEOUT = 30.0
-
-
-class DatabaseConfigError(ValueError):
-    """数据库配置文件缺失、格式错误或取值非法。"""
 
 
 class DatabaseConnectionError(sqlite3.Error):
@@ -53,76 +43,6 @@ class QueryTimeoutError(sqlite3.OperationalError):
     """SQL 执行时间超过限制，已被中止。"""
 
 
-@dataclass(frozen=True)
-class DatabaseConfig:
-    """数据库访问配置，来源于 ``configs/database.yaml``。"""
-
-    database_dir: Path
-    path_template: str
-    query_timeout: float
-
-
-def load_database_config(
-    config_path: str | Path = DATABASE_CONFIG_PATH,
-) -> DatabaseConfig:
-    """加载并校验数据库配置，同一进程内按路径缓存。
-
-    Args:
-        config_path: YAML 配置文件路径，默认 ``configs/database.yaml``。
-
-    Raises:
-        DatabaseConfigError: 文件缺失、不是合法 YAML 或字段取值非法。
-    """
-    return _load_database_config(Path(config_path).resolve())
-
-
-@lru_cache(maxsize=8)
-def _load_database_config(config_path: Path) -> DatabaseConfig:
-    if not config_path.is_file():
-        raise DatabaseConfigError(f"数据库配置文件不存在: {config_path}")
-
-    try:
-        with config_path.open("r", encoding="utf-8") as file:
-            raw = yaml.safe_load(file)
-    except yaml.YAMLError as exc:
-        raise DatabaseConfigError(f"数据库配置文件解析失败: {config_path}（{exc}）") from exc
-
-    section = raw.get("database") if isinstance(raw, dict) else None
-    if not isinstance(section, dict):
-        raise DatabaseConfigError(f"配置缺少顶层 `database` 段: {config_path}")
-
-    database_dir = section.get("dir")
-    path_template = section.get("path_template")
-    query_timeout = section.get("query_timeout")
-
-    if not isinstance(database_dir, str) or not database_dir.strip():
-        raise DatabaseConfigError("配置项 database.dir 必须是非空字符串")
-    if not isinstance(path_template, str) or not path_template.strip():
-        raise DatabaseConfigError("配置项 database.path_template 必须是非空字符串")
-    if not isinstance(query_timeout, (int, float)) or isinstance(query_timeout, bool):
-        raise DatabaseConfigError("配置项 database.query_timeout 必须是数字")
-    if query_timeout <= 0:
-        raise DatabaseConfigError("配置项 database.query_timeout 必须大于 0")
-
-    # 相对路径按项目根目录解析，避免受启动目录影响
-    resolved_dir = Path(database_dir).expanduser()
-    if not resolved_dir.is_absolute():
-        resolved_dir = PROJECT_ROOT / resolved_dir
-
-    try:
-        formatted = path_template.format(dir=resolved_dir, db_id="__db_id__")
-    except (KeyError, IndexError, ValueError) as exc:
-        raise DatabaseConfigError(
-            f"配置项 database.path_template 非法，仅支持 {{dir}} 与 {{db_id}} 占位符: {path_template!r}"
-        ) from exc
-
-    return DatabaseConfig(
-        database_dir=resolved_dir,
-        path_template=path_template,
-        query_timeout=float(query_timeout),
-    )
-
-
 def resolve_database_path(
     db_id: str,
     *,
@@ -135,7 +55,7 @@ def resolve_database_path(
 
     Args:
         db_id: 数据库标识，例如 ``"academic"``。
-        config: 自定义配置，默认读取 ``configs/database.yaml``。
+        config: 自定义配置，默认读取 ``configs/common.yaml``。
 
     Returns:
         已存在的 SQLite 文件路径。
@@ -255,7 +175,7 @@ def connect_database(
         db_path: SQLite 文件路径，一般由 :func:`resolve_database_path` 得到。
         query_timeout: 单条 SQL 的执行超时（秒），默认取配置项 ``query_timeout``；
             同时用作等待数据库文件锁的超时。
-        config: 自定义配置，默认读取 ``configs/database.yaml``。
+        config: 自定义配置，默认读取 ``configs/common.yaml``。
 
     Returns:
         可直接执行 SQL 的 :class:`SQLiteConnection`，使用完毕后应调用 ``close()``，

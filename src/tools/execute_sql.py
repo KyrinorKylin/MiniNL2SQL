@@ -7,7 +7,8 @@
 
 设计约束：
 - 只读连接（``mode=ro``）+ 语句白名单，双重保证只有查询能执行；
-- 单条 SQL 受 ``configs/database.yaml`` 中的 ``query_timeout`` 限制；
+- 单条 SQL 受 ``configs/common.yaml`` 中的 ``database.query_timeout`` 限制；
+- 展示行数受 ``configs/common.yaml`` 中的 ``sql_tool.max_rows`` 限制；
 - 任何异常都转成结构化错误，不向调用方抛异常；
 - 查询成功但无数据时返回 ``success: true`` 与空 ``rows``；
 - ``shape`` 始终是真实行列数，与是否截断无关。
@@ -27,8 +28,8 @@
             "rows": [[1, "alice"], ...],       # 最多 max_rows 行
             "error": null,
             "truncated": true,
-            "max_rows": 100,
-            "message": "结果超过限制，仅展示前 100 行，真实行数为 5000 行",
+            "max_rows": 25,
+            "message": "结果超过限制，仅展示前 25 行，真实行数为 5000 行",
         },
     }
 
@@ -40,10 +41,8 @@ from __future__ import annotations
 
 import sqlite3
 
-from src.database.connection import DatabaseConfig, database_connection
-
-# Agent 可见的最大行数
-DEFAULT_MAX_ROWS = 100
+from src.database.connection import database_connection
+from src.utils.config import ConfigError, DatabaseConfig, load_sql_tool_config
 
 # 允许的查询语句首个关键字（WITH 用于 CTE 查询，VALUES 返回常量行，EXPLAIN 仅做执行计划分析）
 _ALLOWED_KEYWORDS = {"select", "with", "values", "explain"}
@@ -134,23 +133,29 @@ def execute_sql(
     db_id: str,
     sql: str,
     *,
-    max_rows: int = DEFAULT_MAX_ROWS,
+    max_rows: int | None = None,
     config: DatabaseConfig | None = None,
 ) -> dict:
     """在指定数据库上执行一条只读查询。
 
     Args:
         db_id: 数据库标识，例如 ``"academic"``。
-        sql: 待执行的 SQL，只允许 SELECT / WITH / VALUES / EXPLAIN。
-        max_rows: ``observation.rows`` 最多返回的行数，默认 100；``full_result`` 不受影响。
-        config: 自定义配置，默认读取 ``configs/database.yaml``。
+        sql: 待执行的 SQL，只允许 SELECT / WITH / VALUES / EXPLAIN 查询。
+        max_rows: ``observation.rows`` 最多返回的行数，默认取 ``sql_tool.max_rows``
+            （``configs/common.yaml``）；``full_result`` 不受影响。
+        config: 自定义数据库配置，默认读取 ``configs/common.yaml``。
 
     Returns:
         ``{"full_result": ..., "observation": ...}`` 结构化结果；执行失败时
         ``full_result`` 为 None，``observation`` 中给出异常类型与可读信息（不含堆栈）。
     """
+    if max_rows is None:
+        try:
+            max_rows = load_sql_tool_config().max_rows
+        except ConfigError as exc:
+            return _failure("ConfigError", str(exc), 0)
     if not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows < 1:
-        return _failure("ValueError", f"max_rows 必须是正整数，收到: {max_rows!r}", DEFAULT_MAX_ROWS)
+        return _failure("ValueError", f"max_rows 必须是正整数，收到: {max_rows!r}", 0)
     if not isinstance(db_id, str) or not db_id.strip():
         return _failure("ValueError", f"db_id 必须是非空字符串，收到: {db_id!r}", max_rows)
     if not isinstance(sql, str) or not sql.strip():

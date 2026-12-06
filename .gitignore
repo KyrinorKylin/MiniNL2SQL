@@ -3,3 +3,9 @@ data/
 
 # 第三方参考仓库/数据集
 third_party/
+
+model/
+
+__pycache__/
+
+.vscode/

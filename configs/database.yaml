@@ -1,0 +1,10 @@
+# SQLite 数据库访问层配置（阶段 1）
+database:
+  # Spider 原始数据库根目录；相对路径以项目根目录为准，也可以写绝对路径
+  dir: data/raw/database
+
+  # 数据库文件路径模板，可用占位符 {dir} 与 {db_id}
+  path_template: "{dir}/{db_id}/{db_id}.sqlite"
+
+  # 单条 SQL 执行超时（秒），同时作为等待数据库文件锁的超时
+  query_timeout: 30

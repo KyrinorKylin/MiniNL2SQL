@@ -1,6 +1,7 @@
 """SQLite 数据库访问层。
 
 负责根据 db_id 定位 Spider 数据集中的 SQLite 文件，并以只读方式建立连接。
+默认配置读取 configs/database.yaml（不存在时使用内置默认值）。
 """
 
 import sqlite3
@@ -9,22 +10,42 @@ from pathlib import Path
 
 # 项目根目录（src/database/connection.py -> 项目根）
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# Spider 数据库文件根目录
-DATABASE_DIR = PROJECT_ROOT / "data" / "raw" / "database"
+# 配置文件：数据库目录、路径模板、执行超时
+CONFIG_PATH = PROJECT_ROOT / "configs" / "database.yaml"
+
+# 内置默认值（configs/database.yaml 缺失或加载失败时使用）
+DEFAULT_CONFIG = {
+    "dir": "data/raw/database",
+    "path_template": "{dir}/{db_id}/{db_id}.sqlite",
+    "query_timeout": 30,
+}
+
+
+def _load_config() -> dict:
+    """加载 configs/database.yaml 中的 database 配置，失败时回退默认值。"""
+    try:
+        import yaml
+
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        return {**DEFAULT_CONFIG, **(data.get("database") or {})}
+    except Exception:
+        return dict(DEFAULT_CONFIG)
 
 
 class DBNotFoundError(Exception):
     """指定的 db_id 不存在或缺少对应的 .sqlite 文件。"""
 
 
-def resolve_db_path(db_id: str, database_dir: Path = DATABASE_DIR) -> Path:
+def resolve_db_path(db_id: str, config: dict | None = None) -> Path:
     """根据 db_id 定位 SQLite 文件路径。
 
-    数据目录结构：data/raw/database/<db_id>/<db_id>.sqlite
+    路径由 configs/database.yaml 的 path_template 决定，
+    默认为 data/raw/database/<db_id>/<db_id>.sqlite。
 
     Args:
         db_id: 数据库 ID，例如 "inn_1"。
-        database_dir: 数据库根目录，默认为项目内 data/raw/database。
+        config: 可选的覆盖配置，默认读取配置文件。
 
     Returns:
         对应的 .sqlite 文件路径。
@@ -32,19 +53,17 @@ def resolve_db_path(db_id: str, database_dir: Path = DATABASE_DIR) -> Path:
     Raises:
         DBNotFoundError: db_id 不存在、不是目录，或缺少 <db_id>.sqlite 文件。
     """
+    cfg = config or _load_config()
     if not db_id or not isinstance(db_id, str):
         raise DBNotFoundError(f"非法的 db_id: {db_id!r}")
 
-    db_dir = database_dir / db_id
-    if not db_dir.is_dir():
-        raise DBNotFoundError(
-            f"数据库 {db_id!r} 不存在，目录未找到: {db_dir}。"
-            f"可用数据库示例: {sorted(p.name for p in database_dir.glob('*'))[:5]}"
-        )
-
-    db_path = db_dir / f"{db_id}.sqlite"
+    db_path = PROJECT_ROOT / cfg["path_template"].format(dir=cfg["dir"], db_id=db_id)
     if not db_path.is_file():
-        raise DBNotFoundError(f"数据库 {db_id!r} 缺少 SQLite 文件: {db_path}")
+        db_dir = PROJECT_ROOT / cfg["dir"]
+        raise DBNotFoundError(
+            f"数据库 {db_id!r} 不存在，SQLite 文件未找到: {db_path}。"
+            f"可用数据库示例: {sorted(p.name for p in db_dir.glob('*') if p.is_dir())[:5]}"
+        )
 
     return db_path
 
@@ -52,7 +71,7 @@ def resolve_db_path(db_id: str, database_dir: Path = DATABASE_DIR) -> Path:
 def _install_timeout(conn: sqlite3.Connection, timeout: float) -> None:
     """通过 progress_handler 实现语句级执行超时。
 
-    SQLite 本身不支持 SELECT 语句超时（timeout 参数只作用于锁等待），
+    SQLite 本身不支持 SELECT 语句超时（connect 的 timeout 参数只作用于锁等待），
     这里在虚拟机每执行若干步时检查耗时，超时则中断语句并抛出
     sqlite3.OperationalError("interrupted")。
     """
@@ -67,7 +86,7 @@ def _install_timeout(conn: sqlite3.Connection, timeout: float) -> None:
 
 def connect_sqlite(
     db_path: Path | str,
-    timeout: float = 30.0,
+    timeout: float,
     row_factory: type | None = sqlite3.Row,
 ) -> sqlite3.Connection:
     """以只读模式打开 SQLite 文件并返回 Connection。
@@ -107,13 +126,14 @@ class SQLiteDB:
 
     用法:
         with SQLiteDB("inn_1") as db:
-            rows = db.conn.execute("SELECT * FROM customers LIMIT 5").fetchall()
+            rows = db.conn.execute("SELECT * FROM rooms LIMIT 5").fetchall()
     """
 
-    def __init__(self, db_id: str, timeout: float = 30.0):
+    def __init__(self, db_id: str, timeout: float | None = None):
+        cfg = _load_config()
         self.db_id = db_id
-        self.timeout = timeout
-        self.db_path = resolve_db_path(db_id)
+        self.timeout = timeout if timeout is not None else float(cfg["query_timeout"])
+        self.db_path = resolve_db_path(db_id, cfg)
         self._conn: sqlite3.Connection | None = None
 
     @property
@@ -139,10 +159,17 @@ class SQLiteDB:
         self.close()
 
 
-def create_connection(db_id: str, timeout: float = 30.0) -> sqlite3.Connection:
+def create_connection(db_id: str, timeout: float | None = None) -> sqlite3.Connection:
     """一步到位：输入 db_id，返回可执行 SQL 的只读 Connection。
+
+    Args:
+        db_id: 数据库 ID，例如 "inn_1"。
+        timeout: SQL 执行超时秒数，默认取 configs/database.yaml 的 query_timeout。
 
     Raises:
         DBNotFoundError: db_id 不存在。
     """
-    return connect_sqlite(resolve_db_path(db_id), timeout=timeout)
+    cfg = _load_config()
+    if timeout is None:
+        timeout = float(cfg["query_timeout"])
+    return connect_sqlite(resolve_db_path(db_id, cfg), timeout=timeout)

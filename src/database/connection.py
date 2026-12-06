@@ -37,6 +37,14 @@ class DBNotFoundError(Exception):
     """指定的 db_id 不存在或缺少对应的 .sqlite 文件。"""
 
 
+class DBConnectionError(Exception):
+    """打开数据库失败（文件损坏、权限不足、无法读取等）。"""
+
+
+class QueryTimeoutError(Exception):
+    """SQL 执行时间超过限制，已被中止。"""
+
+
 def resolve_db_path(db_id: str, config: dict | None = None) -> Path:
     """根据 db_id 定位 SQLite 文件路径。
 
@@ -98,6 +106,10 @@ def connect_sqlite(
 
     Returns:
         只读的 sqlite3.Connection 对象，可直接 execute 执行 SQL。
+
+    Raises:
+        DBNotFoundError: db_id / 文件不存在。
+        DBConnectionError: 打开失败（文件损坏、无法读取等）。
     """
     path = Path(db_path)
     if not path.is_file():
@@ -105,11 +117,41 @@ def connect_sqlite(
 
     # 使用 URI 只读模式打开，防止任何写操作破坏原始数据
     uri = path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        # 读取 sqlite_master 强制访问文件头与 b-tree，
+        # 及时发现损坏/非 SQLite 文件（connect 本身对这些文件不会报错）
+        conn.execute("SELECT count(*) FROM sqlite_master")
+    except sqlite3.Error as e:
+        close_connection(locals().get("conn"))
+        raise DBConnectionError(f"打开数据库失败: {path} ({e})") from e
+
     if row_factory is not None:
         conn.row_factory = row_factory
     _install_timeout(conn, timeout)
     return conn
+
+
+def execute_sql(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple = (),
+) -> list:
+    """在指定连接上执行 SQL 并返回全部结果行。
+
+    执行超时（progress_handler 中断）时抛出 QueryTimeoutError，
+    其余 SQL 错误（语法错误、表/字段不存在等）原样抛出 sqlite3.Error，
+    供上层工具转化为 Agent 可读的 Observation。
+    """
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as e:
+        # progress_handler 中断语句时 SQLite 抛 "interrupted"
+        if "interrupted" in str(e).lower():
+            raise QueryTimeoutError(
+                f"SQL 执行超时被中止: {sql[:100]}{'...' if len(sql) > 100 else ''}"
+            ) from e
+        raise
 
 
 def close_connection(conn: sqlite3.Connection | None) -> None:
@@ -144,8 +186,8 @@ class SQLiteDB:
         return self._conn
 
     def execute(self, sql: str, params: tuple = ()) -> list:
-        """执行只读 SQL 并返回全部结果行。"""
-        return self.conn.execute(sql, params).fetchall()
+        """执行只读 SQL 并返回全部结果行；超时抛 QueryTimeoutError。"""
+        return execute_sql(self.conn, sql, params)
 
     def close(self) -> None:
         close_connection(self._conn)
@@ -168,6 +210,7 @@ def create_connection(db_id: str, timeout: float | None = None) -> sqlite3.Conne
 
     Raises:
         DBNotFoundError: db_id 不存在。
+        DBConnectionError: 打开数据库失败。
     """
     cfg = _load_config()
     if timeout is None:

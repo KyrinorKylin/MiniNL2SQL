@@ -86,6 +86,9 @@ class ToolError:
 # SQLite 报错文本 -> 错误类型，按顺序匹配（小写子串）
 _SQLITE_MESSAGE_RULES: tuple[tuple[str, ErrorType], ...] = (
     ("syntax error", ErrorType.SQL_SYNTAX_ERROR),
+    # 语句不完整（如结尾多一个运算符）与非法 token 同属语法错误
+    ("incomplete input", ErrorType.SQL_SYNTAX_ERROR),
+    ("unrecognized token", ErrorType.SQL_SYNTAX_ERROR),
     ("no such table", ErrorType.TABLE_NOT_FOUND),
     ("no such column", ErrorType.COLUMN_NOT_FOUND),
     ("interrupted", ErrorType.SQL_TIMEOUT_ERROR),

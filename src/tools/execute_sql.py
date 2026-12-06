@@ -10,7 +10,7 @@
 - 单条 SQL 受 ``configs/common.yaml`` 中的 ``database.query_timeout`` 限制；
 - 展示行数受 ``configs/common.yaml`` 中的 ``sql_tool.max_rows`` 限制；
 - 任何异常都转成结构化错误，不向调用方抛异常；
-- 查询成功但无数据时返回 ``success: true`` 与空 ``rows``；
+- 查询成功但无数据时返回 ``success: true`` 与空 ``rows``，并在 ``notice`` 中说明空结果不是错误；
 - ``shape`` 始终是真实的 ``[行数, 列数]``，与是否截断无关。
 
 输出格式::
@@ -105,7 +105,10 @@ def _success(columns: list[str], rows: list[list], max_rows: int) -> dict:
     """构造成功结果：观察视图截断到 max_rows，完整视图保留全部行。"""
     shape = [len(rows), len(columns)]
     truncated = len(rows) > max_rows
-    if truncated:
+    if not rows:
+        # 空结果不等于执行失败，显式告知模型这是"查询成功但无数据"
+        notice = "查询执行成功，但没有满足条件的数据；空结果不代表执行错误"
+    elif truncated:
         notice = f"结果超过限制，仅展示前 {max_rows} 行，真实行数为 {len(rows)} 行"
     else:
         notice = f"结果未超过限制，共 {len(rows)} 行"
